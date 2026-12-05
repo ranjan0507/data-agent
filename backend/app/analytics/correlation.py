@@ -29,7 +29,7 @@ def run(dataset:Dataset, values:dict[str,Any])->dict[str,Any]:
 		)
 		if len(columns)<2:
 			raise AnalysisFunctionError(
-				"insuffecient_columns",
+				"insufficient_columns",
 				"Correlation requires at least two numeric columns."
 			)
 		expression=[

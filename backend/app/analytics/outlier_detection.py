@@ -30,8 +30,8 @@ def run(dataset:Dataset, values:dict[str,Any])->dict[str,Any]:
 			column=quote_identifier(name)
 			q1,q3 = connection.execute(
 				f"""
-				SELECT QUANTILE_CONT({columns},0.25),
-						QUANTILE_CONT({columns},0.75)
+				SELECT QUANTILE_CONT({column},0.25),
+						QUANTILE_CONT({column},0.75)
 				FROM _analysis_dataset
 				"""
 			).fetchone()

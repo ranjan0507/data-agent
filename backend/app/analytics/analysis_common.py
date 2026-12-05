@@ -2,7 +2,7 @@ from contextlib import contextmanager
 from datetime import date,datetime,time
 from decimal import Decimal
 import math
-from typing import Any, Generator
+from typing import Any, Iterator
 
 import duckdb
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator
@@ -13,7 +13,7 @@ from backend.app.db.models import Dataset
 MAX_ANALYSIS_COLUMNS=50
 
 NUMERIC_TYPES={
-	"TINYINT","SMALLINT","INTEGER","BIGINT","HUGEINT","UTINYINT","USMALLINT"
+	"TINYINT","SMALLINT","INTEGER","BIGINT","HUGEINT","UTINYINT","USMALLINT",
 	"UINTEGER","UBIGINT","FLOAT","DOUBLE","REAL","DECIMAL"
 }
 
@@ -72,7 +72,7 @@ def validate_parameters(
 
 
 @contextmanager
-def dataset_connection(dataset:Dataset)-> Generator[duckdb.DuckDBPyConnection]:
+def dataset_connection(dataset:Dataset)->Iterator[duckdb.DuckDBPyConnection]:
 	try:
 		path=get_dataset_path(dataset)
 	except DatasetFileError as exc:
@@ -166,7 +166,7 @@ def resolve_columns(
 			)
 	return selected
 
-def json_value(value,Any)->Any:
+def json_value(value:Any)->Any:
 	if isinstance(value,(datetime,date,time)):
 		return value.isoformat()
 	if isinstance(value, Decimal):
