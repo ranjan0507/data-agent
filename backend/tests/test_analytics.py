@@ -1,8 +1,5 @@
-from pathlib import Path
-
 import pytest
 
-from backend.app.core.config import settings
 from backend.app.db.models import Dataset
 from backend.app.analytics.dataset_profile import (
     DatasetProfileError,
@@ -10,28 +7,14 @@ from backend.app.analytics.dataset_profile import (
 )
 
 
-def make_dataset(path: Path) -> Dataset:
-    return Dataset(
-        id=1,
-        owner_id=1,
-        original_filename="data.csv",
-        stored_filename=path.name,
-        file_size=path.stat().st_size,
-        content_type="text/csv",
-    )
-
-
 def test_profile_reports_schema_missing_values_duplicates_and_summaries(
-    tmp_path, monkeypatch
+    write_dataset
 ):
-    monkeypatch.setattr(settings, "storage_dir", str(tmp_path))
-    csv_path = tmp_path / f"{'a' * 32}.csv"
-    csv_path.write_text(
+    dataset = write_dataset(
         "name,score,flag\nAlice,10,true\n,20,false\nNA,,true\nNA,,true\n",
-        encoding="utf-8",
     )
 
-    profile = get_dataset_profile(make_dataset(csv_path))
+    profile = get_dataset_profile(dataset)
 
     assert profile["row_count"] == 4
     assert profile["column_count"] == 3
@@ -47,25 +30,22 @@ def test_profile_reports_schema_missing_values_duplicates_and_summaries(
 
 
 def test_profile_bounds_rows_columns_and_categorical_values(
-    tmp_path, monkeypatch
+    write_dataset
 ):
-    monkeypatch.setattr(settings, "storage_dir", str(tmp_path))
-    csv_path = tmp_path / f"{'b' * 32}.csv"
 
     columns = ["category"] + [f"column_{index}" for index in range(50)]
     rows = [
         [f"value-{row % 11}"] + [str(row + index) for index in range(50)]
         for row in range(105)
     ]
-    csv_path.write_text(
+    dataset = write_dataset(
         ",".join(columns)
         + "\n"
         + "\n".join(",".join(row) for row in rows)
         + "\n",
-        encoding="utf-8",
     )
 
-    profile = get_dataset_profile(make_dataset(csv_path))
+    profile = get_dataset_profile(dataset)
 
     assert profile["row_count"] == 105
     assert profile["column_count"] == 51
@@ -76,9 +56,8 @@ def test_profile_bounds_rows_columns_and_categorical_values(
     assert profile["preview_truncated"] is True
 
 
-def test_profile_rejects_missing_dataset_file(tmp_path, monkeypatch):
-    monkeypatch.setattr(settings, "storage_dir", str(tmp_path))
-    missing_path = tmp_path / f"{'c' * 32}.csv"
+def test_profile_rejects_missing_dataset_file(storage_dir):
+    missing_path = storage_dir / f"{'c' * 32}.csv"
     dataset = Dataset(
         id=1,
         owner_id=1,
@@ -92,8 +71,7 @@ def test_profile_rejects_missing_dataset_file(tmp_path, monkeypatch):
         get_dataset_profile(dataset)
 
 
-def test_profile_rejects_invalid_stored_filename(tmp_path, monkeypatch):
-    monkeypatch.setattr(settings, "storage_dir", str(tmp_path))
+def test_profile_rejects_invalid_stored_filename():
     dataset = Dataset(
         id=1,
         owner_id=1,
@@ -105,4 +83,3 @@ def test_profile_rejects_invalid_stored_filename(tmp_path, monkeypatch):
 
     with pytest.raises(DatasetProfileError, match="invalid stored filename"):
         get_dataset_profile(dataset)
-        

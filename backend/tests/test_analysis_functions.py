@@ -1,38 +1,14 @@
-from pathlib import Path
-
 import pytest
 
 from backend.app.analytics.analysis_common import AnalysisFunctionError
 from backend.app.analytics.functions import run_analysis_function
-from backend.app.core.config import settings
-from backend.app.db.models import Dataset
-
-
-def make_dataset(path: Path) -> Dataset:
-    return Dataset(
-        id=1,
-        owner_id=1,
-        original_filename="data.csv",
-        stored_filename=path.name,
-        file_size=path.stat().st_size,
-        content_type="text/csv",
-    )
-
-
-def write_dataset(tmp_path: Path, content: str, monkeypatch) -> Dataset:
-    monkeypatch.setattr(settings, "storage_dir", str(tmp_path))
-    path = tmp_path / f"{'a' * 32}.csv"
-    path.write_text(content, encoding="utf-8")
-    return make_dataset(path)
 
 
 def test_descriptive_statistics_returns_numeric_and_categorical_summaries(
-    tmp_path, monkeypatch
+    write_dataset
 ):
     dataset = write_dataset(
-        tmp_path,
         "score,group\n10,a\n20,b\n30,a\n",
-        monkeypatch,
     )
 
     response = run_analysis_function(
@@ -63,11 +39,9 @@ def test_descriptive_statistics_returns_numeric_and_categorical_summaries(
     }
 
 
-def test_correlation_uses_pairwise_non_null_rows(tmp_path, monkeypatch):
+def test_correlation_uses_pairwise_non_null_rows(write_dataset):
     dataset = write_dataset(
-        tmp_path,
         "x,y,constant\n1,2,7\n2,4,7\n3,6,7\n4,,7\n",
-        monkeypatch,
     )
 
     response = run_analysis_function(
@@ -83,13 +57,11 @@ def test_correlation_uses_pairwise_non_null_rows(tmp_path, monkeypatch):
 
 
 def test_outlier_detection_uses_iqr_and_caps_distinct_outlier_values(
-    tmp_path, monkeypatch
+    write_dataset
 ):
     values = list(range(1, 21)) + [100, 101, 102]
     dataset = write_dataset(
-        tmp_path,
         "value\n" + "\n".join(map(str, values)) + "\n",
-        monkeypatch,
     )
 
     response = run_analysis_function(
@@ -109,9 +81,9 @@ def test_outlier_detection_uses_iqr_and_caps_distinct_outlier_values(
 
 
 def test_analysis_returns_structured_error_for_invalid_parameters(
-    tmp_path, monkeypatch
+    write_dataset
 ):
-    dataset = write_dataset(tmp_path, "score\n10\n20\n", monkeypatch)
+    dataset = write_dataset("score\n10\n20\n")
 
     with pytest.raises(AnalysisFunctionError) as error:
         run_analysis_function(
@@ -126,8 +98,8 @@ def test_analysis_returns_structured_error_for_invalid_parameters(
     )
 
 
-def test_analysis_rejects_unknown_columns(tmp_path, monkeypatch):
-    dataset = write_dataset(tmp_path, "score\n10\n20\n", monkeypatch)
+def test_analysis_rejects_unknown_columns(write_dataset):
+    dataset = write_dataset("score\n10\n20\n")
 
     with pytest.raises(AnalysisFunctionError) as error:
         run_analysis_function(
@@ -139,8 +111,8 @@ def test_analysis_rejects_unknown_columns(tmp_path, monkeypatch):
     assert error.value.code == "invalid_columns"
 
 
-def test_correlation_requires_two_numeric_columns(tmp_path, monkeypatch):
-    dataset = write_dataset(tmp_path, "score\n10\n20\n", monkeypatch)
+def test_correlation_requires_two_numeric_columns(write_dataset):
+    dataset = write_dataset("score\n10\n20\n")
 
     with pytest.raises(AnalysisFunctionError) as error:
         run_analysis_function(dataset, "correlation", {})
