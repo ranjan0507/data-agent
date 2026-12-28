@@ -16,7 +16,6 @@ os.environ.update(
     ACCESS_TOKEN_EXPIRE_MINUTES="60",
 )
 
-from backend.app.api.routes import health
 from backend.app.core.config import settings
 from backend.app.core.security import create_access_token
 from backend.app.db import database
@@ -43,8 +42,6 @@ def session_factory(monkeypatch):
     sessions = sessionmaker(bind=engine, autoflush=False)
     monkeypatch.setattr(database, "SessionLocal", sessions)
     monkeypatch.setattr(database, "engine", engine)
-    # The health route imports the engine directly and bypasses get_db.
-    monkeypatch.setattr(health, "engine", engine)
     try:
         database.Base.metadata.create_all(engine)
         yield sessions

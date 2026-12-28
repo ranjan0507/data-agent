@@ -1,4 +1,5 @@
 import pytest
+from sqlalchemy.exc import SQLAlchemyError
 
 from backend.app import storage
 
@@ -59,7 +60,9 @@ def test_upload_rejects_invalid_files(client, auth_headers, storage_dir):
     assert not list(storage_dir.iterdir())
 
 
-def test_upload_rejects_files_over_limit(client, auth_headers, storage_dir, monkeypatch):
+def test_upload_rejects_files_over_limit(
+    client, auth_headers, storage_dir, monkeypatch
+):
     headers = auth_headers("large-upload@example.com")
     monkeypatch.setattr(storage, "MAX_UPLOAD_SIZE", 5)
 
@@ -88,20 +91,22 @@ def test_dataset_is_private_and_delete_removes_file(client, auth_headers, storag
     dataset_id = upload.json()["id"]
     saved_file = next(storage_dir.glob("*.csv"))
 
-    assert client.get(
-        f"/datasets/{dataset_id}", headers=other_headers
-    ).status_code == 404
-    assert client.delete(
-        f"/datasets/{dataset_id}", headers=other_headers
-    ).status_code == 404
+    assert (
+        client.get(f"/datasets/{dataset_id}", headers=other_headers).status_code == 404
+    )
+    assert (
+        client.delete(f"/datasets/{dataset_id}", headers=other_headers).status_code
+        == 404
+    )
     assert saved_file.exists()
 
     deleted = client.delete(f"/datasets/{dataset_id}", headers=owner_headers)
     assert deleted.status_code == 204
     assert not saved_file.exists()
-    assert client.get(
-        f"/datasets/{dataset_id}", headers=owner_headers
-    ).status_code == 404
+    assert (
+        client.get(f"/datasets/{dataset_id}", headers=owner_headers).status_code == 404
+    )
+
 
 def test_storage_rejects_paths_outside_dataset_directory(storage_dir):
     outside = storage_dir.parent / ("a" * 32 + ".csv")
@@ -125,3 +130,65 @@ def test_uploaded_file_uses_managed_storage_name(client, auth_headers, storage_d
     (saved,) = storage_dir.iterdir()
     assert saved.name != "sales.csv"
     assert storage.get_dataset_path(saved.name).read_bytes() == content
+
+
+def test_failed_metadata_commit_removes_csv(
+    client, auth_headers, storage_dir, session_factory, monkeypatch
+):
+    headers = auth_headers("rollback@example.com")
+
+    def fail_commit(self):
+        raise SQLAlchemyError("Commit failed")
+
+    monkeypatch.setattr(session_factory.class_, "commit", fail_commit)
+    response = client.post(
+        "/datasets",
+        headers=headers,
+        files={"file": ("data.csv", b"score\n1\n", "text/csv")},
+    )
+    assert response.status_code == 500
+    assert response.json()["detail"] == "Could not save dataset metadata."
+    assert not list(storage_dir.iterdir())
+    assert client.get("/datasets", headers=headers).json() == []
+
+
+def test_delete_reports_file_cleanup_failure(client, auth_headers, monkeypatch):
+    headers = auth_headers("cleanup@example.com")
+    upload = client.post(
+        "/datasets",
+        headers=headers,
+        files={"file": ("data.csv", b"score\n1\n", "text/csv")},
+    )
+    url = f"/datasets/{upload.json()['id']}"
+
+    def fail_delete(filename):
+        raise OSError("File unavailable")
+
+    monkeypatch.setattr(storage, "delete_csv", fail_delete)
+    response = client.delete(url, headers=headers)
+    assert response.status_code == 500
+    assert (
+        response.json()["detail"]
+        == "Dataset metadata was deleted, but its file could not be removed."
+    )
+    assert client.get(url, headers=headers).status_code == 404
+
+
+def test_refresh_failure_keeps_committed_csv(
+    client, auth_headers, storage_dir, session_factory, monkeypatch
+):
+    headers = auth_headers("refresh@example.com")
+
+    def fail_refresh(self, dataset):
+        raise SQLAlchemyError("Refresh failed")
+
+    monkeypatch.setattr(session_factory.class_, "refresh", fail_refresh)
+    response = client.post(
+        "/datasets",
+        headers=headers,
+        files={"file": ("data.csv", b"score\n1\n", "text/csv")},
+    )
+    assert response.status_code == 500
+    assert len(client.get("/datasets", headers=headers).json()) == 1
+    (saved,) = storage_dir.iterdir()
+    assert saved.read_bytes() == b"score\n1\n"

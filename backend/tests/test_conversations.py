@@ -66,15 +66,37 @@ def test_conversation_messages_persist_and_are_private(client, auth_headers):
     assert listed.json()[0]["content"] == "What is the total?"
     assert listed.json()[0]["role"] == "user"
 
-    assert client.post(
-        f"/datasets/{dataset_id}/conversations",
-        headers=other_headers,
-    ).status_code == 404
-    assert client.get(
-        f"/conversations/{conversation_id}",
-        headers=other_headers,
-    ).status_code == 404
-    assert client.get(
+    assert (
+        client.post(
+            f"/datasets/{dataset_id}/conversations",
+            headers=other_headers,
+        ).status_code
+        == 404
+    )
+    assert (
+        client.get(
+            f"/conversations/{conversation_id}",
+            headers=other_headers,
+        ).status_code
+        == 404
+    )
+    assert (
+        client.get(
+            f"/conversations/{conversation_id}/messages",
+            headers=other_headers,
+        ).status_code
+        == 404
+    )
+    denied = client.post(
         f"/conversations/{conversation_id}/messages",
         headers=other_headers,
-    ).status_code == 404
+        json={"role": "user", "content": "Unauthorized"},
+    )
+    assert denied.status_code == 404
+    assert denied.json()["detail"] == "Conversation not found."
+    assert (
+        client.get(
+            f"/conversations/{conversation_id}/messages", headers=owner_headers
+        ).json()
+        == listed.json()
+    )
