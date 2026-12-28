@@ -1,11 +1,10 @@
 import pytest
 
-from backend.app.analytics.analysis_common import AnalysisFunctionError
-from backend.app.analytics.functions import run_analysis_function
+from backend.app.analytics.functions import AnalysisFunctionError, run_analysis_function
 
 
 def test_descriptive_statistics_returns_numeric_and_categorical_summaries(
-    write_dataset
+    write_dataset,
 ):
     dataset = write_dataset(
         "score,group\n10,a\n20,b\n30,a\n",
@@ -56,9 +55,7 @@ def test_correlation_uses_pairwise_non_null_rows(write_dataset):
     assert matrix["x"]["constant"] is None
 
 
-def test_outlier_detection_uses_iqr_and_caps_distinct_outlier_values(
-    write_dataset
-):
+def test_outlier_detection_uses_iqr_and_caps_distinct_outlier_values(write_dataset):
     values = list(range(1, 21)) + [100, 101, 102]
     dataset = write_dataset(
         "value\n" + "\n".join(map(str, values)) + "\n",
@@ -80,9 +77,7 @@ def test_outlier_detection_uses_iqr_and_caps_distinct_outlier_values(
     assert result["truncated"] is True
 
 
-def test_analysis_returns_structured_error_for_invalid_parameters(
-    write_dataset
-):
+def test_analysis_returns_structured_error_for_invalid_parameters(write_dataset):
     dataset = write_dataset("score\n10\n20\n")
 
     with pytest.raises(AnalysisFunctionError) as error:
@@ -93,9 +88,7 @@ def test_analysis_returns_structured_error_for_invalid_parameters(
         )
 
     assert error.value.code == "invalid_arguments"
-    assert error.value.as_dict()["error"]["details"][0]["field"] == (
-        "top_values_limit"
-    )
+    assert error.value.as_dict()["error"]["details"][0]["field"] == ("top_values_limit")
 
 
 def test_analysis_rejects_unknown_columns(write_dataset):
@@ -126,3 +119,23 @@ def test_dispatcher_rejects_unsupported_function_including_forecast():
 
     assert error.value.code == "unsupported_function"
     assert error.value.as_dict()["error"]["code"] == "unsupported_function"
+
+
+def test_statistics_multiple_columns_and_missing_values(write_dataset):
+    text = "a" * 250
+    dataset = write_dataset(f"x,y,label\n1,10,{text}\n,20,{text}\n")
+    columns = run_analysis_function(dataset, "descriptive_statistics", {})["result"][
+        "columns"
+    ]
+    assert columns["x"]["missing_count"] == 1
+    assert columns["x"]["std_dev"] is None
+    assert columns["y"]["mean"] == 15
+    assert columns["label"]["top_values"] == [{"value": text[:200] + "...", "count": 2}]
+
+
+def test_statistics_preserve_dataset_error_code(write_dataset):
+    dataset = write_dataset("value\n1\n")
+    dataset.stored_filename = "../outside.csv"
+    with pytest.raises(AnalysisFunctionError) as error:
+        run_analysis_function(dataset, "descriptive_statistics", {})
+    assert error.value.code == "dataset_unavailable"

@@ -1,6 +1,6 @@
 import pytest
 
-from backend.app.analytics.duckdb_engine import (
+from backend.app.analytics.engine import (
     MAX_RESULT_ROWS,
     SQLExecutionError,
     run_sql,
@@ -49,4 +49,20 @@ def test_caps_returned_rows_and_marks_truncation(write_dataset):
 
     assert result["returned_row_count"] == MAX_RESULT_ROWS
     assert len(result["rows"]) == MAX_RESULT_ROWS
+    assert result["truncated"] is True
+
+
+def test_sql_preserves_long_values_within_response_limit(write_dataset):
+    text = "x" * 250
+    dataset = write_dataset(f"label\n{text}\n")
+    result = run_sql(dataset, "SELECT label FROM _dataset")
+    assert result["rows"] == [[text]]
+    assert result["truncated"] is False
+
+
+def test_sql_truncates_on_byte_limit(write_dataset, monkeypatch):
+    monkeypatch.setattr("backend.app.analytics.engine.MAX_RESPONSE_BYTES", 250)
+    dataset = write_dataset("label\nshort\n" + "x" * 250 + "\n")
+    result = run_sql(dataset, "SELECT label FROM _dataset ORDER BY label")
+    assert result["rows"] == [["short"]]
     assert result["truncated"] is True
