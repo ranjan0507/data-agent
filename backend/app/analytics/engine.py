@@ -5,6 +5,7 @@ from contextlib import contextmanager
 from datetime import date, datetime, time
 from decimal import Decimal
 from typing import Any, Iterator
+from time import monotonic
 
 import duckdb
 
@@ -18,7 +19,7 @@ from backend.app.storage import (
 MAX_RESULT_ROWS = 1000
 MAX_RESPONSE_BYTES = 4 * 1024 * 1024
 QUERY_TIMEOUT_SECONDS = 5
-
+FETCH_BATCH_SIZE = 1000
 
 class SQLExecutionError(Exception):
     pass
@@ -117,99 +118,155 @@ def _json_bytes(value: Any) -> bytes:
         value, ensure_ascii=False, allow_nan=False, separators=(",", ":")
     ).encode("utf-8")
 
+def _iter_rows(
+        cursor: duckdb.DuckDBPyConnection,
+        deadline: float
+)-> Iterator[list[Any]]:
+    while True:
+        if monotonic() >= deadline:
+            raise SQLQueryTimeoutError(
+                f"SQL execution exceeded {QUERY_TIMEOUT_SECONDS} seconds."
+            )
+        batch=cursor.fetchmany(FETCH_BATCH_SIZE)
+        if monotonic()>=deadline:
+            raise SQLQueryTimeoutError(
+                f"SQL execution exceeded {QUERY_TIMEOUT_SECONDS} seconds."
+            )
+        if not batch:
+            break
+        for row in batch:
+            yield json_value(row)
 
-def run_sql(dataset: Dataset, query: str) -> dict[str, Any]:
+@contextmanager
+def execute_sql(
+    dataset: Dataset,
+    query: str
+)->Iterator[tuple[list[str],list[str],Iterator[list[Any]]]]:
     try:
-        validated_sql = validate_sql(query)
-        dataset_path = get_dataset_path(dataset.stored_filename)
-    except (SQLValidationError, DatasetFileError) as exc:
+        validated_sql=validate_sql(query)
+        dataset_path=get_dataset_path(dataset.stored_filename)
+    except (SQLValidationError,DatasetFileError) as exc:
         raise SQLExecutionError(str(exc)) from exc
 
     try:
-        connection = _connect()
+        connection=_connect()
     except DuckDBUnavailable as exc:
         raise SQLExecutionError(str(exc)) from exc
 
-    timed_out = threading.Event()
-    lock = threading.Lock()
-    connection_closed = False
+    timed_out=threading.Event()
+    lock=threading.Lock()
+    connection_closed=False
+    deadline=monotonic()+QUERY_TIMEOUT_SECONDS
 
-    def interrupt_query() -> None:
-        nonlocal connection_closed
+    def interrupt_query()->None:
         with lock:
             if not connection_closed:
                 timed_out.set()
                 connection.interrupt()
 
-    timer = threading.Timer(QUERY_TIMEOUT_SECONDS, interrupt_query)
+    timer = threading.Timer(
+        QUERY_TIMEOUT_SECONDS,
+        interrupt_query
+    )
+
     timer.start()
+
     try:
-        connection.read_csv(str(dataset_path), auto_detect=True).create_view(
-            "_dataset_source"
-        )
+        connection.read_csv(
+            str(dataset_path),
+            auto_detect=True
+        ).create_view("_dataset_source")
         connection.execute(
-            'CREATE TEMP TABLE "_dataset" AS SELECT * FROM "_dataset_source"'
+            'CREATE TEMP TABLE "_dataset"'
+            'AS SELECT * FROM "_dataset_source"'
         )
         connection.execute('DROP VIEW "_dataset_source"')
         connection.execute("SET enable_external_access=false")
+
+        if timed_out.is_set() or monotonic() >= deadline:
+            raise SQLQueryTimeoutError(
+                f"SQL execution exceeded {QUERY_TIMEOUT_SECONDS} seconds."
+            )
         cursor = connection.execute(validated_sql)
         if cursor.description is None:
-            raise SQLExecutionError("The SQL query did not return tabular results.")
-        response: dict[str, Any] = {
-            "columns": [description[0] for description in cursor.description],
-            "column_types": [str(description[1]) for description in cursor.description],
-            "rows": [],
-            "returned_row_count": 0,
-            "truncated": False,
+            raise SQLExecutionError(
+                "The SQL query did not return tabular results."
+            )
+        columns=[
+            description[0]
+            for description in cursor.description
+        ]
+        column_types=[
+            str(description[1])
+            for description in cursor.description
+        ]
+        rows=_iter_rows(cursor,deadline)
+        yield columns, column_types, rows
+
+    except duckdb.Error as exc:
+        if timed_out.is_set() or monotonic()>=deadline:
+            raise SQLQueryTimeoutError(
+                f"SQL execution exceeded {QUERY_TIMEOUT_SECONDS} seconds."
+            ) from exc
+        raise SQLExecutionError(
+            "DuckDB could not execute the SQL query."
+        ) from exc
+    finally:
+        timer.cancel()
+        with lock:
+            connection_closed=True
+            connection.close()
+
+def run_sql(dataset: Dataset, query: str) -> dict[str, Any]:
+    with execute_sql(dataset,query) as (columns,column_types,rows):
+        response: dict[str,Any]={
+            "columns":columns,
+            "column_types":column_types,
+            "rows":[],
+            "returned_row_count":0,
+            "truncated":False
         }
-        current_size = len(_json_bytes(response))
-        if current_size > MAX_RESPONSE_BYTES:
-            raise SQLExecutionError("Result metadata exceeds the response-size limit.")
-        while True:
-            row = cursor.fetchone()
-            if row is None:
+
+        current_size=len(_json_bytes(response))
+        if current_size>MAX_RESPONSE_BYTES:
+            raise SQLExecutionError(
+                "Result metadata exceeds the response-size limit."
+            )
+
+        for row in rows:
+            if response["returned_row_count"]>=MAX_RESULT_ROWS:
+                response["truncated"]=True
                 break
 
-            if response["returned_row_count"] >= MAX_RESULT_ROWS:
-                response["truncated"] = True
-                break
-            json_row = json_value(row)
-            encoded_row = _json_bytes(json_row)
-            next_count = response["returned_row_count"] + 1
-            separator_size = 1 if response["rows"] else 0
-            count_size_increase = len(str(next_count)) - len(
-                str(response["returned_row_count"])
+            encoded_row=_json_bytes(row)
+            next_count=response["returned_row_count"]+1
+            separator_size=1 if response["rows"] else 0
+            count_size_increase=(
+                len(str(next_count)) - len(str(response["returned_row_count"]))
             )
             next_size = (
-                current_size + separator_size + len(encoded_row) + count_size_increase
+                current_size
+                + separator_size
+                + len(encoded_row)
+                + count_size_increase
             )
-            if next_size > MAX_RESPONSE_BYTES:
+
+            if next_size>MAX_RESPONSE_BYTES:
                 if not response["rows"]:
                     raise SQLExecutionError(
                         "A result row exceeds the response-size limit."
                     )
-                response["truncated"] = True
+                response["truncated"]=True
                 break
+            response["rows"].append(row)
+            response["returned_row_count"]=next_count
+            current_size=next_size
 
-            response["rows"].append(json_row)
-            response["returned_row_count"] = next_count
-            current_size = next_size
-
-        if len(_json_bytes(response)) > MAX_RESPONSE_BYTES:
-            raise SQLExecutionError("Result exceeds the response-size limit.")
+        if len(_json_bytes(response))>MAX_RESPONSE_BYTES:
+            raise SQLExecutionError(
+                "Result exceeds the response-size limit."
+            )
         return response
-    except duckdb.Error as exc:
-        if timed_out.is_set():
-            raise SQLQueryTimeoutError(
-                f"SQL execution exceeded {QUERY_TIMEOUT_SECONDS} seconds."
-            ) from exc
-        raise SQLExecutionError("DuckDB could not execute the SQL query.")
-    finally:
-        timer.cancel()
-        with lock:
-            connection_closed = True
-            connection.close()
-
 
 def numeric_summaries(
     connection: duckdb.DuckDBPyConnection, names: list[str]

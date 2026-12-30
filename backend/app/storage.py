@@ -1,8 +1,10 @@
 import csv
+import json
 import re
 import uuid
+from collections.abc import Iterable, Iterator
 from pathlib import Path
-from typing import BinaryIO
+from typing import Any, BinaryIO
 
 from backend.app.core.config import settings
 
@@ -10,6 +12,7 @@ MAX_UPLOAD_SIZE = 50 * 1024 * 1024
 CHUNK_SIZE = 1024 * 1024
 
 _STORED_FILENAME_PATTERN = re.compile(r"[0-9a-f]{32}\.csv")
+_RESULT_FILENAME_PATTERN = re.compile(r"[0-9a-f]{32}\.jsonl")
 
 
 class DatasetFileError(Exception):
@@ -87,3 +90,61 @@ def get_dataset_path(filename: str) -> Path:
     if path.parent != storage_dir or not path.is_file():
         raise DatasetFileError("Dataset file was not found.")
     return path
+
+
+def _result_directory() -> Path:
+    storage_dir = Path(settings.storage_dir).resolve()
+    directory = (storage_dir / "results").resolve()
+    if directory.parent != storage_dir:
+        raise ValueError("Invalid result storage directory.")
+    return directory
+
+
+def save_result(rows: Iterable[list[Any] | tuple[Any, ...]]) -> tuple[str, int]:
+    directory = _result_directory()
+    directory.mkdir(parents=True, exist_ok=True)
+    storage_key = f"{uuid.uuid4().hex}.jsonl"
+    path = directory / storage_key
+    row_count = 0
+
+    destination = path.open("x", encoding="utf-8", newline="\n")
+
+    try:
+        with destination:
+            for row in rows:
+                if not isinstance(row, (list, tuple)):
+                    raise ValueError("Each result row must be a list or tuple.")
+                line = json.dumps(
+                    row, ensure_ascii=False, allow_nan=False, separators=(",", ":")
+                )
+                destination.write(line + "\n")
+                row_count += 1
+    except BaseException:
+        # Clean up interrupted writes, including cancellation, then propagate the error.
+        path.unlink(missing_ok=True)
+        raise
+    return storage_key, row_count
+
+
+def read_result(storage_key: str) -> Iterator[list[Any]]:
+    if not _RESULT_FILENAME_PATTERN.fullmatch(storage_key):
+        raise ValueError("Invalid result storage key.")
+
+    directory = _result_directory()
+    path = (directory / storage_key).resolve()
+    if path.parent != directory or not path.is_file():
+        raise FileNotFoundError("Result file was not found.")
+
+    with path.open("r", encoding="utf-8") as source:
+        for line in source:
+            row = json.loads(line)
+            if not isinstance(row, list):
+                raise ValueError("Invalid result row.")
+            yield row
+
+
+def delete_result(storage_key: str) -> None:
+    if not _RESULT_FILENAME_PATTERN.fullmatch(storage_key):
+        raise ValueError("Invalid result storage key.")
+    path = _result_directory() / storage_key
+    path.unlink(missing_ok=True)
