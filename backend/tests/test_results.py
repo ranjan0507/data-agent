@@ -1,5 +1,7 @@
 import asyncio
+import csv
 import json
+from io import StringIO
 
 import pytest
 from sqlalchemy import select
@@ -484,3 +486,111 @@ def test_result_isolated_between_datasets(scope, sql_result, session_factory):
 def test_nonexistent_result_returns_none(scope, session_factory):
     with session_factory() as db:
         assert results.get_owned_result(db, **scope, result_id="a" * 32) is None
+
+
+def test_result_pages(scope, sql_result):
+    for page, expected in [(1, [[10], [20]]), (2, [[30]]), (3, [])]:
+        data = results.get_result_page(
+            **scope, result_id=sql_result, page=page, page_size=2
+        )
+        assert data["rows"] == expected
+        assert data["row_count"] == 3
+        assert data["total_pages"] == 2
+        assert data["page"] == page
+
+
+def test_empty_result_page(scope):
+    key = execute_and_store(**scope, query="SELECT x FROM _dataset WHERE FALSE")
+    data = results.get_result_page(**scope, result_id=key)
+    assert data["page_size"] == 100
+    assert data["total_pages"] == 0
+    assert data["rows"] == []
+    assert data["columns"] == [{"name": "x", "type": "BIGINT"}]
+
+
+@pytest.mark.parametrize(
+    "page,size", [(0, 10), (True, 10), (1, 0), (1, 1001), (1, 2.5)]
+)
+def test_invalid_page(scope, sql_result, page, size):
+    with pytest.raises(ValueError):
+        results.get_result_page(
+            **scope, result_id=sql_result, page=page, page_size=size
+        )
+
+
+def test_page_requires_ownership(scope, sql_result, monkeypatch):
+    def forbidden_read(key):
+        pytest.fail("Unauthorized file access")
+
+    monkeypatch.setattr(storage, "read_result", forbidden_read)
+    other = dict(scope, owner_id=scope["owner_id"] + 1)
+    with pytest.raises(PermissionError):
+        results.get_result_page(**other, result_id=sql_result)
+
+
+def test_page_detects_missing_rows(scope, sql_result, storage_dir):
+    (path,) = (storage_dir / "results").iterdir()
+    path.write_text("[10]\n", encoding="utf-8")
+    with pytest.raises(ValueError, match="metadata"):
+        results.get_result_page(**scope, result_id=sql_result)
+
+
+def test_page_at_maximum_size(scope):
+    query = "SELECT a.x FROM _dataset a " + " ".join(
+        f"CROSS JOIN _dataset {alias}" for alias in "bcdefg"
+    )
+    key = execute_and_store(**scope, query=query)
+    first = results.get_result_page(**scope, result_id=key, page_size=1000)
+    last = results.get_result_page(**scope, result_id=key, page=3, page_size=1000)
+    assert first["total_pages"] == 3
+    assert len(first["rows"]) == 1000
+    assert len(last["rows"]) == 187
+
+
+def test_csv_complete(scope):
+    query = "SELECT a.x FROM _dataset a " + " ".join(
+        f"CROSS JOIN _dataset {alias}" for alias in "bcdefghi"
+    )
+    key = execute_and_store(**scope, query=query)
+    chunks = list(results.iter_result_csv(**scope, result_id=key))
+    assert len(chunks) > 1
+    rows = list(csv.reader(StringIO("".join(chunks))))
+    assert rows[0] == ["x"]
+    assert len(rows) == 3**9 + 1
+
+
+def test_csv_empty(scope):
+    key = execute_and_store(**scope, query="SELECT x FROM _dataset WHERE FALSE")
+    assert "".join(results.iter_result_csv(**scope, result_id=key)) == "x\r\n"
+
+
+def test_csv_quoting(scope):
+    query = """SELECT 'a,"b"
+c' AS label, NULL AS missing FROM _dataset LIMIT 1"""
+    key = execute_and_store(**scope, query=query)
+    text = "".join(results.iter_result_csv(**scope, result_id=key))
+    assert list(csv.reader(StringIO(text))) == [
+        ["label", "missing"], ['a,"b"\nc', ""]
+    ]
+
+
+def test_csv_statistics(scope):
+    key = execute_and_store(**scope, function_name="descriptive_statistics")
+    text = "".join(results.iter_result_csv(**scope, result_id=key))
+    header, row = csv.reader(StringIO(text))
+    assert header == ["result"]
+    assert json.loads(row[0])["columns"]["x"]["mean"] == 20
+
+
+def test_csv_requires_ownership(scope, sql_result):
+    other = dict(scope, owner_id=scope["owner_id"] + 1)
+    with pytest.raises(PermissionError):
+        next(results.iter_result_csv(**other, result_id=sql_result))
+
+
+@pytest.mark.parametrize("content", ["[10]", "[10,20]", "[10]\n[20]\n[30]\n[40]"])
+def test_csv_rejects_inconsistent_rows(scope, sql_result, storage_dir, content):
+    (path,) = (storage_dir / "results").iterdir()
+    path.write_text(content, encoding="utf-8")
+    with pytest.raises(ValueError, match="Stored result"):
+        list(results.iter_result_csv(**scope, result_id=sql_result))

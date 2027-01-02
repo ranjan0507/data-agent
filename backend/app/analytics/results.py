@@ -2,6 +2,10 @@ import json
 import logging
 from contextlib import closing
 from typing import Any
+from itertools import islice
+import csv
+from collections.abc import Iterator
+from io import StringIO
 
 from sqlalchemy.orm import Session
 from sqlalchemy import select,update
@@ -19,6 +23,8 @@ logger = logging.getLogger(__name__)
 
 MAX_PREVIEW_ROWS = 100
 MAX_PREVIEW_BYTES = 64 * 1024
+
+MAX_PAGE_SIZE=1000
 
 
 def _mark_failed(analysis_id: int, storage_key: str | None) -> None:
@@ -214,3 +220,111 @@ def get_result_preview(
 
     preview["rows"] = rows
     return preview
+
+def get_result_page(
+        *,
+        owner_id:int,
+        dataset_id:int,
+        conversation_id:int,
+        result_id:str,
+        page:int=1,
+        page_size:int=100
+)->dict[str,Any]:
+    if type(page) is not int or page<1:
+        raise ValueError("Page must be a positive integer.")
+    if type(page_size) is not int or not 1<=page_size<=MAX_PAGE_SIZE:
+        raise ValueError(
+            f"Page size must be between 1 and {MAX_PAGE_SIZE}."
+		)
+    with database.SessionLocal() as db:
+        result = get_owned_result(
+            db,
+            owner_id=owner_id,
+            dataset_id=dataset_id,
+            conversation_id=conversation_id,
+            result_id=result_id
+		)
+        if result is None:
+            raise PermissionError("Result not found.")
+        columns=result.columns
+        total=result.row_count
+        key=result.storage_key
+    start = (page-1)*page_size
+    stop=min(start+page_size,total)
+    rows=[]
+    if start<total or (total==0 and page==1):
+        with closing(storage.read_result(key)) as source:
+            rows=list(islice(source,start,stop))
+            if len(rows)!=stop-start or any(
+                len(row)!=len(columns) for row in rows
+			):
+                raise ValueError("Stored result does not match its metadata.")
+            if stop==total and next(source,None) is not None:
+                raise ValueError(
+                    "Stored result has unexpected extra rows."
+				)
+    return {
+        "result_id":result_id,
+        "columns":columns,
+        "row_count":total,
+        "page":page,
+        "page_size":page_size,
+        "total_pages":(total+page_size-1)//page_size,
+        "rows":rows
+	}
+
+def iter_result_csv(
+        *,
+        owner_id:int,
+		dataset_id:int,
+        conversation_id:int,
+        result_id:str
+)-> Iterator[str]:
+    with database.SessionLocal() as db:
+        result=get_owned_result(
+            db,
+            owner_id=owner_id,
+            dataset_id=dataset_id,
+            conversation_id=conversation_id,
+            result_id=result_id
+		)
+        if result is None:
+            raise PermissionError("Result not found.")
+        names=[
+            column["name"]
+            for column in result.columns
+		]
+        total=result.row_count
+        key=result.storage_key
+        
+    with closing(storage.read_result(key)) as source,StringIO(
+        newline=""
+	) as buffer:
+        writer=csv.writer(buffer)
+        writer.writerow(names)
+        for index in range(total):
+            row=next(source,None)
+            if row is None or len(row)!=len(names):
+                raise ValueError(
+                    "Stored result does not match its metadata."
+				)
+            writer.writerow(
+                json.dumps(
+                    value,
+                    ensure_ascii=False,
+                    allow_nan=False
+				)
+                if isinstance(value,(dict,list))
+                else value 
+                for value in row
+			)
+            if buffer.tell()>=64*1024:
+                yield buffer.getvalue()
+                buffer.seek(0)
+                buffer.truncate()
+        if next(source,None) is not None:
+            raise ValueError(
+                "Stored result has unexpected extra rows."
+			)
+        if buffer.tell():
+            yield buffer.getvalue()
