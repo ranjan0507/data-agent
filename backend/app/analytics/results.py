@@ -1,4 +1,6 @@
+import json
 import logging
+from contextlib import closing
 from typing import Any
 
 from sqlalchemy import update
@@ -13,6 +15,9 @@ from backend.app.services.conversations import get_owned_conversation
 from backend.app.services.datasets import get_owned_dataset
 
 logger = logging.getLogger(__name__)
+
+MAX_PREVIEW_ROWS = 100
+MAX_PREVIEW_BYTES = 64 * 1024
 
 
 def _mark_failed(analysis_id: int, storage_key: str | None) -> None:
@@ -124,3 +129,72 @@ def execute_and_store(
             db.rollback()
             _mark_failed(analysis_id, storage_key)
             raise
+
+
+def _json_size(value: Any) -> int:
+    text = json.dumps(value, ensure_ascii=False, allow_nan=False, separators=(",", ":"))
+    return len(text.encode("utf-8"))
+
+
+def get_result_preview(
+    *,
+    owner_id: int,
+    dataset_id: int,
+    conversation_id: int,
+    result_id: str,
+    limit: int = 20,
+) -> dict[str, Any]:
+    if type(limit) is not int or not 1 <= limit <= MAX_PREVIEW_ROWS:
+        raise ValueError(f"Preview limit must be between 1 and {MAX_PREVIEW_ROWS}.")
+
+    with database.SessionLocal() as db:
+        conversation = get_owned_conversation(
+            db, conversation_id=conversation_id, owner_id=owner_id
+        )
+        if conversation is None or conversation.dataset_id != dataset_id:
+            raise PermissionError("Result not found.")
+
+        result = db.get(Result, result_id)
+        if (
+            result is None
+            or result.dataset_id != dataset_id
+            or result.conversation_id != conversation_id
+        ):
+            raise PermissionError("Result not found.")
+
+        columns = result.columns
+        total = result.row_count
+        key = result.storage_key
+
+    preview = {
+        "result_id": result_id,
+        "columns": columns,
+        "row_count": total,
+        "returned_row_count": 0,
+        "truncated": total > 0,
+        "rows": [],
+    }
+    if _json_size(preview) > MAX_PREVIEW_BYTES:
+        raise ValueError("Result metadata exceeds the preview size limit.")
+
+    rows = []
+    row_bytes = 0
+    with closing(storage.read_result(key)) as source:
+        for count in range(1, min(limit, total) + 1):
+            row = next(source, None)
+            if row is None or len(row) != len(columns):
+                raise ValueError("Stored result does not match its metadata.")
+
+            row_bytes += _json_size(row) + (1 if rows else 0)
+            header = dict(preview, returned_row_count=count, truncated=count < total)
+            if _json_size(header) + row_bytes > MAX_PREVIEW_BYTES:
+                break
+
+            rows.append(row)
+            preview = header
+
+        if len(rows) == total and next(source, None) is not None:
+            raise ValueError("Stored result does not match its metadata.")
+
+    preview["rows"] = rows
+    return preview

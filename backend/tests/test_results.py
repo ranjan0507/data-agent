@@ -1,13 +1,15 @@
 import asyncio
+import json
 
 import pytest
 from sqlalchemy import select
 from sqlalchemy.exc import SQLAlchemyError
 
 from backend.app import storage
+from backend.app.analytics import results
 from backend.app.analytics.engine import SQLExecutionError
 from backend.app.analytics.functions import AnalysisFunctionError
-from backend.app.analytics.results import execute_and_store
+from backend.app.analytics.results import execute_and_store, get_result_preview
 from backend.app.db.models import AnalysisRecord, Conversation, Dataset, Result, User
 
 
@@ -319,3 +321,116 @@ def test_commit_failure_preserves_consistency(
             assert record.status == "failed"
             assert result is None
             assert not list(storage_dir.rglob("*.jsonl"))
+
+
+@pytest.fixture
+def sql_result(scope):
+    return execute_and_store(**scope, query="SELECT x FROM _dataset ORDER BY x")
+
+
+def test_preview_limit_and_schema(scope, sql_result):
+    preview = get_result_preview(**scope, result_id=sql_result, limit=2)
+    assert preview == dict(
+        result_id=sql_result,
+        columns=[{"name": "x", "type": "BIGINT"}],
+        row_count=3,
+        returned_row_count=2,
+        truncated=True,
+        rows=[[10], [20]],
+    )
+    complete = get_result_preview(**scope, result_id=sql_result, limit=3)
+    assert complete["rows"] == [[10], [20], [30]]
+    assert complete["truncated"] is False
+
+
+def test_default_preview_limit(scope):
+    key = execute_and_store(
+        **scope,
+        query="SELECT a.x FROM _dataset a CROSS JOIN _dataset b CROSS JOIN _dataset c",
+    )
+    preview = get_result_preview(**scope, result_id=key)
+    assert preview["row_count"] == 27
+    assert preview["returned_row_count"] == len(preview["rows"]) == 20
+    assert preview["truncated"] is True
+
+
+def test_empty_preview(scope):
+    key = execute_and_store(**scope, query="SELECT x FROM _dataset WHERE FALSE")
+    preview = get_result_preview(**scope, result_id=key)
+    assert preview["columns"] == [{"name": "x", "type": "BIGINT"}]
+    assert preview["row_count"] == preview["returned_row_count"] == 0
+    assert preview["rows"] == []
+    assert preview["truncated"] is False
+
+
+def test_function_preview(scope):
+    key = execute_and_store(**scope, function_name="descriptive_statistics")
+    preview = get_result_preview(**scope, result_id=key)
+    assert preview["rows"][0][0]["columns"]["x"]["mean"] == 20
+    assert preview["truncated"] is False
+
+
+@pytest.mark.parametrize("limit", [0, -1, 101, True, 1.5])
+def test_invalid_preview_limit(scope, sql_result, limit):
+    with pytest.raises(ValueError, match="Preview limit"):
+        get_result_preview(**scope, result_id=sql_result, limit=limit)
+
+
+@pytest.mark.parametrize(
+    "field", ["owner_id", "dataset_id", "conversation_id", "result_id"]
+)
+def test_preview_checks_scope_before_storage(scope, sql_result, field, monkeypatch):
+    request = dict(scope, result_id=sql_result)
+    request[field] = "a" * 32 if field == "result_id" else request[field] + 1
+    monkeypatch.setattr(
+        storage, "read_result", lambda key: pytest.fail("Unauthorized read")
+    )
+    with pytest.raises(PermissionError, match="Result not found"):
+        get_result_preview(**request)
+
+
+def test_preview_byte_limit_includes_metadata_and_unicode(scope, monkeypatch):
+    key = execute_and_store(
+        **scope, query="SELECT '" + chr(233) * 50 + "' AS label FROM _dataset"
+    )
+    first = get_result_preview(**scope, result_id=key, limit=1)
+    size = len(
+        json.dumps(first, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+    )
+    monkeypatch.setattr(results, "MAX_PREVIEW_BYTES", size)
+    assert get_result_preview(**scope, result_id=key) == first
+    monkeypatch.setattr(results, "MAX_PREVIEW_BYTES", size - 1)
+    preview = get_result_preview(**scope, result_id=key)
+    assert preview["returned_row_count"] == 0
+    assert preview["truncated"] is True
+    monkeypatch.setattr(results, "MAX_PREVIEW_BYTES", 1)
+    with pytest.raises(ValueError, match="metadata exceeds"):
+        get_result_preview(**scope, result_id=key)
+
+
+def test_preview_stops_at_limit_and_closes_reader(scope, sql_result, monkeypatch):
+    closed = []
+
+    def rows(key):
+        try:
+            yield [10]
+            pytest.fail("Read past preview limit")
+        finally:
+            closed.append(True)
+
+    monkeypatch.setattr(storage, "read_result", rows)
+    assert get_result_preview(**scope, result_id=sql_result, limit=1)["rows"] == [[10]]
+    assert closed == [True]
+
+
+@pytest.mark.parametrize(
+    "content", [None, "invalid", "[10]", "[10,20]", "[1]\n[2]\n[3]\n[4]"]
+)
+def test_preview_unavailable_or_corrupt(scope, sql_result, storage_dir, content):
+    (path,) = (storage_dir / "results").iterdir()
+    if content is None:
+        path.unlink()
+    else:
+        path.write_text(content, encoding="utf-8")
+    with pytest.raises(FileNotFoundError if content is None else ValueError):
+        get_result_preview(**scope, result_id=sql_result)
