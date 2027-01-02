@@ -3,14 +3,15 @@ import logging
 from contextlib import closing
 from typing import Any
 
-from sqlalchemy import update
+from sqlalchemy.orm import Session
+from sqlalchemy import select,update
 from sqlalchemy.exc import SQLAlchemyError
 
 from backend.app import storage
 from backend.app.analytics.engine import execute_sql
 from backend.app.analytics.functions import run_analysis_function
 from backend.app.db import database
-from backend.app.db.models import AnalysisRecord, Result
+from backend.app.db.models import AnalysisRecord, Result, Conversation, Dataset
 from backend.app.services.conversations import get_owned_conversation
 from backend.app.services.datasets import get_owned_dataset
 
@@ -130,6 +131,26 @@ def execute_and_store(
             _mark_failed(analysis_id, storage_key)
             raise
 
+def get_owned_result(
+        db:Session,
+        *,
+        owner_id:int,
+        dataset_id:int,
+        conversation_id:int,
+        result_id:str
+)->Result|None:
+    return db.scalar(
+        select(Result)
+        .join(Conversation,Result.conversation_id==Conversation.id)
+        .join(Dataset,Conversation.dataset_id==Dataset.id)
+        .where(
+            Result.id==result_id,
+            Result.dataset_id==dataset_id,
+            Result.conversation_id==conversation_id,
+            Dataset.id==dataset_id,
+            Dataset.owner_id==owner_id
+		)
+	)
 
 def _json_size(value: Any) -> int:
     text = json.dumps(value, ensure_ascii=False, allow_nan=False, separators=(",", ":"))
@@ -148,23 +169,18 @@ def get_result_preview(
         raise ValueError(f"Preview limit must be between 1 and {MAX_PREVIEW_ROWS}.")
 
     with database.SessionLocal() as db:
-        conversation = get_owned_conversation(
-            db, conversation_id=conversation_id, owner_id=owner_id
-        )
-        if conversation is None or conversation.dataset_id != dataset_id:
+        result = get_owned_result(
+            db,
+            owner_id=owner_id,
+            dataset_id=dataset_id,
+            conversation_id=conversation_id,
+            result_id=result_id
+		)
+        if result is None:
             raise PermissionError("Result not found.")
-
-        result = db.get(Result, result_id)
-        if (
-            result is None
-            or result.dataset_id != dataset_id
-            or result.conversation_id != conversation_id
-        ):
-            raise PermissionError("Result not found.")
-
-        columns = result.columns
-        total = result.row_count
-        key = result.storage_key
+        columns=result.columns
+        total=result.row_count
+        key=result.storage_key
 
     preview = {
         "result_id": result_id,

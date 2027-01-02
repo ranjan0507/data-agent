@@ -434,3 +434,53 @@ def test_preview_unavailable_or_corrupt(scope, sql_result, storage_dir, content)
         path.write_text(content, encoding="utf-8")
     with pytest.raises(FileNotFoundError if content is None else ValueError):
         get_result_preview(**scope, result_id=sql_result)
+
+
+def test_owner_can_access_result(scope, sql_result, session_factory):
+    with session_factory() as db:
+        result = results.get_owned_result(db, **scope, result_id=sql_result)
+        assert result is not None
+        assert result.id == sql_result
+        assert result.dataset_id == scope["dataset_id"]
+        assert result.conversation_id == scope["conversation_id"]
+
+
+def test_other_user_cannot_access_result(scope, sql_result, session_factory):
+    with session_factory.begin() as db:
+        other = User(email="other-user@example.com", hashed_password="unused")
+        db.add(other)
+        db.flush()
+        request = dict(scope, owner_id=other.id)
+        assert results.get_owned_result(db, **request, result_id=sql_result) is None
+
+
+def test_result_isolated_between_conversations(scope, sql_result, session_factory):
+    with session_factory.begin() as db:
+        other = Conversation(dataset_id=scope["dataset_id"])
+        db.add(other)
+        db.flush()
+        request = dict(scope, conversation_id=other.id)
+        assert results.get_owned_result(db, **request, result_id=sql_result) is None
+
+
+def test_result_isolated_between_datasets(scope, sql_result, session_factory):
+    with session_factory.begin() as db:
+        dataset = Dataset(
+            owner_id=scope["owner_id"],
+            original_filename="other.csv",
+            stored_filename="b" * 32 + ".csv",
+            file_size=100,
+            content_type="text/csv",
+        )
+        db.add(dataset)
+        db.flush()
+        conversation = Conversation(dataset_id=dataset.id)
+        db.add(conversation)
+        db.flush()
+        request = dict(scope, dataset_id=dataset.id, conversation_id=conversation.id)
+        assert results.get_owned_result(db, **request, result_id=sql_result) is None
+
+
+def test_nonexistent_result_returns_none(scope, session_factory):
+    with session_factory() as db:
+        assert results.get_owned_result(db, **scope, result_id="a" * 32) is None
