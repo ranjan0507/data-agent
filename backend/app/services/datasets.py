@@ -6,7 +6,7 @@ from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import Session
 
 from backend.app import storage
-from backend.app.db.models import Dataset
+from backend.app.db.models import Dataset, Result
 
 logger = logging.getLogger(__name__)
 
@@ -65,13 +65,38 @@ def get_owned_dataset(db: Session, *, dataset_id: int, owner_id: int) -> Dataset
 
 
 def delete_dataset(db: Session, dataset: Dataset) -> None:
-    stored_filename = dataset.stored_filename
-    db.delete(dataset)
-    db.commit()
+    try:
+        db.refresh(dataset, with_for_update=True)
+        stored_filename = dataset.stored_filename
+        keys = db.scalars(
+            select(Result.storage_key).where(Result.dataset_id == dataset.id)
+        ).all()
+        db.delete(dataset)
+        db.commit()
+    except SQLAlchemyError as exc:
+        db.rollback()
+        raise DatasetPersistenceError("Could not delete dataset metadata.") from exc
+
+    csv_failed = False
     try:
         storage.delete_csv(stored_filename)
-    except OSError as exc:
+    except (OSError, ValueError):
         logger.exception("Failed to remove deleted dataset file")
+        csv_failed = True
+
+    results_failed = False
+    for key in keys:
+        try:
+            storage.delete_result(key)
+        except (OSError, ValueError):
+            logger.exception("Failed to remove result file %r", key)
+            results_failed = True
+
+    if results_failed:
+        raise DatasetPersistenceError(
+            "Dataset metadata was deleted, but some files could not be removed."
+        )
+    if csv_failed:
         raise DatasetPersistenceError(
             "Dataset metadata was deleted, but its file could not be removed."
-        ) from exc
+        )

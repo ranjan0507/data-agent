@@ -81,11 +81,6 @@ def download_csv(scope:dict=Depends(result_scope)):
 	except (ValueError, OSError, StopIteration) as exc:
 		raise HTTPException(
 			status_code=500,
-			detail="Result not found."
-		) from exc
-	except (ValueError, OSError, StopIteration) as exc:
-		raise HTTPException(
-			status_code=500,
 			detail="Could not read result."
 		) from exc
 	return StreamingResponse(
